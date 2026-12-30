@@ -1,0 +1,383 @@
+<!-- ... existing code ... -->
+  <!-- Toast con acción de deshacer -->
+  <div id="toast" hidden><span></span> <button type="button">Deshacer</button></div>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import { getFirestore, doc, setDoc, deleteDoc, collection, onSnapshot, updateDoc, getDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'gatos-al-dia-default';
+    let fbDb = null, fbAuth = null, fbUser = null;
+    try {
+      if (typeof __firebase_config !== 'undefined') {
+        const fbApp = initializeApp(JSON.parse(__firebase_config));
+        fbDb = getFirestore(fbApp);
+        fbAuth = getAuth(fbApp);
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(fbAuth, __initial_auth_token);
+        } else {
+          await signInAnonymously(fbAuth);
+        }
+        fbUser = fbAuth.currentUser;
+      }
+    } catch (e) {
+      console.warn('Sin conexión a la nube, usando almacenamiento local.', e);
+    }
+    window.__GATOS_FB = fbDb && fbUser ? { db: fbDb, user: fbUser, appId, doc, setDoc, deleteDoc, collection, onSnapshot, updateDoc, getDoc } : null;
+    window.dispatchEvent(new Event('gatos-fb-ready'));
+  </script>
+
+  <script>
+// Gatos al día. Guarda los datos en el navegador (localStorage, clave 'gatos-al-dia')
+// y opcionalmente los sincroniza en tiempo real mediante un Código de hogar.
+{
+<!-- ... existing code ... -->
+  let view1 = 'gatos',
+    docs = {},
+    mode = 'load',
+    col = null,
+    sel = null,
+    dlg = null,
+    undoFn = null,
+    tt,
+    houseCode = '',
+    fbUnsub = null;
+  const LS = 'gatos-al-dia',
+    LS_CODE = 'gatos-al-dia-hogar',
+    cats = () =>
+      Object.values(docs)
+        .filter((d) => d && d.kind === 'cat')
+        .sort((a, b) => (a.order || 0) - (b.order || 0)),
+    home = () => docs.casa || {},
+    dayKey = () => 'dia-' + today(),
+    day = () => docs[dayKey()] || { kind: 'day', meals: {} };
+<!-- ... existing code ... -->
+  function put(key, data) {
+    const d = data && copy(data);
+    if (d) docs[key] = d;
+    else delete docs[key];
+    render();
+    local();
+    if (mode === 'fb' && window.__GATOS_FB && houseCode) {
+      const { db, appId, doc, setDoc, deleteDoc } = window.__GATOS_FB;
+      const ref = doc(db, 'artifacts', appId, 'public', 'data', 'hogar-' + houseCode, key);
+      (d ? setDoc(ref, d) : deleteDoc(ref)).catch(() => {
+        note('No se pudo sincronizar el último cambio. Guardado localmente.');
+      });
+      return;
+    }
+    if (mode === 'local') return;
+    if (busy[key]) {
+      busy[key] = 2;
+      return;
+    }
+<!-- ... existing code ... -->
+  function houseBox() {
+    const paste = '<button data-a="paste" data-f="hp">Pegar una copia</button>',
+      copyB = '<button data-a="copycats" data-f="hc">Copiar mis gatos</button>',
+      syncActive = mode === 'fb' && houseCode,
+      codeUI = `
+        <div style="background:var(--bg);border:1.5px solid var(--line);border-radius:16px;padding:14px;margin-bottom:14px">
+          <h3 style="margin-bottom:6px">Sincronizar con Código de hogar</h3>
+          <p class="s" style="margin-bottom:10px">Usa el mismo código con tu hermana para compartir los mismos gatos en tiempo real. Tu amiga puede usar otro código diferente para sus propios gatos.</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <input id="hcode-in" type="text" value="${h(houseCode)}" placeholder="Ej: CASA-1234" maxlength="24" style="flex:1;min-width:140px;padding:8px 12px;border:1.5px solid var(--line2);border-radius:12px;background:var(--card);font-weight:800;text-transform:uppercase">
+            <button class="go" data-a="sethouse">Conectar</button>
+            <button data-a="newhouse">Nuevo código</button>
+            ${houseCode ? '<button data-a="copycode">Copiar código</button>' : ''}
+          </div>
+          <p class="s" style="margin-top:8px">${syncActive ? `<strong class="ok">Conectado al hogar: ${h(houseCode)}</strong>. Los cambios se sincronizan al instante.` : window.__GATOS_FB ? 'Ingresa o genera un código para sincronizar tus gatos en la nube.' : 'Sin conexión a la nube en este momento. Tus datos se guardan solo en este navegador.'}</p>
+        </div>`,
+      free = `<h3 style="margin-top:14px">Llevar los gatos a otro teléfono (copia de texto)</h3><p class="s">Envíale una copia de las fichas como texto. Es una copia de hoy: después cada teléfono sigue por su lado.</p><div class="acts" style="margin-top:10px">${copyB}${paste}</div>`;
+    $('house').innerHTML = codeUI + free;
+  }
+<!-- ... existing code ... -->
+  // Análisis automático de foto directo en el navegador (Gratis, sin API/internet)
+  // Usa <canvas> para recortar/escalar la foto, extraer 1-4 colores dominantes con k-means
+  // y mapear cada zona de la cara del gato al color dominante más cercano.
+  function rgbToHex(r, g, b) {
+    return '#' + [r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
+  }
+  function colorDist(a, b) {
+    const dr = a[0] - b[0], dg = a[1] - b[1], db = a[2] - b[2];
+    return dr * dr + dg * dg + db * db;
+  }
+  function kMeansColors(pixels, k = 4, iters = 8) {
+    if (!pixels.length) return [[139, 147, 160]];
+    const centers = [pixels[Math.floor(pixels.length * 0.5)].slice()];
+    while (centers.length < k && centers.length < pixels.length) {
+      let best = pixels[0], bestD = -1;
+      for (let i = 0; i < pixels.length; i += Math.max(1, Math.floor(pixels.length / 80))) {
+        const p = pixels[i];
+        const minD = Math.min(...centers.map((c) => colorDist(p, c)));
+        if (minD > bestD) { bestD = minD; best = p; }
+      }
+      if (bestD < 400) break;
+      centers.push(best.slice());
+    }
+    for (let it = 0; it < iters; it++) {
+      const sums = centers.map(() => [0, 0, 0, 0]);
+      for (const p of pixels) {
+        let bi = 0, bd = Infinity;
+        for (let i = 0; i < centers.length; i++) {
+          const d = colorDist(p, centers[i]);
+          if (d < bd) { bd = d; bi = i; }
+        }
+        sums[bi][0] += p[0]; sums[bi][1] += p[1]; sums[bi][2] += p[2]; sums[bi][3]++;
+      }
+      for (let i = 0; i < centers.length; i++) {
+        if (sums[i][3] > 0) {
+          centers[i] = [sums[i][0] / sums[i][3], sums[i][1] / sums[i][3], sums[i][2] / sums[i][3]];
+        }
+      }
+    }
+    const counts = centers.map(() => 0);
+    for (const p of pixels) {
+      let bi = 0, bd = Infinity;
+      for (let i = 0; i < centers.length; i++) {
+        const d = colorDist(p, centers[i]);
+        if (d < bd) { bd = d; bi = i; }
+      }
+      counts[bi]++;
+    }
+    return centers
+      .map((c, i) => ({ c, n: counts[i] }))
+      .filter((x) => x.n > pixels.length * 0.05)
+      .sort((a, b) => b.n - a.n)
+      .slice(0, 4)
+      .map((x) => x.c);
+  }
+  function avgRegion(data, size, x0, y0, x1, y1) {
+    let r = 0, g = 0, b = 0, n = 0;
+    const ix0 = Math.max(0, Math.floor(x0 * size)), iy0 = Math.max(0, Math.floor(y0 * size));
+    const ix1 = Math.min(size, Math.ceil(x1 * size)), iy1 = Math.min(size, Math.ceil(y1 * size));
+    for (let y = iy0; y < iy1; y++) {
+      for (let x = ix0; x < ix1; x++) {
+        const idx = (y * size + x) * 4;
+        r += data[idx]; g += data[idx + 1]; b += data[idx + 2]; n++;
+      }
+    }
+    return n ? [r / n, g / n, b / n] : [139, 147, 160];
+  }
+  function nearestIdx(rgb, palette) {
+    let bi = 0, bd = Infinity;
+    for (let i = 0; i < palette.length; i++) {
+      const d = colorDist(rgb, palette[i]);
+      if (d < bd) { bd = d; bi = i; }
+    }
+    return bi;
+  }
+  async function fromPhoto(file) {
+    const say = (t) => {
+        const m = $('lk-msg');
+        if (m) m.textContent = t;
+      },
+      mine = dlg,
+      busyBtn = (on) => {
+        const u = $('lk-up');
+        if (u) u.classList.toggle('busy', on);
+      };
+    try {
+      const bmp = await createImageBitmap(file);
+      const S = 120;
+      const cv = document.createElement('canvas');
+      cv.width = cv.height = S;
+      const ctx = cv.getContext('2d', { willReadFrequently: true });
+      const minSide = Math.min(bmp.width, bmp.height);
+      const sx = (bmp.width - minSide) / 2;
+      const sy = (bmp.height - minSide) / 2;
+      ctx.drawImage(bmp, sx, sy, minSide, minSide, 0, 0, S, S);
+      if (dlg !== mine) return;
+
+      const im = new Image();
+      im.alt = 'Foto elegida';
+      im.src = cv.toDataURL('image/jpeg', 0.85);
+      $('lk-in').replaceChildren(im);
+      say('Analizando los colores de la foto en tu navegador…');
+      busyBtn(true);
+
+      const imgData = ctx.getImageData(0, 0, S, S).data;
+      // Color de fondo aproximado desde las 4 esquinas para descartar fondo exterior muy distinto
+      const corners = [
+        avgRegion(imgData, S, 0, 0, 0.1, 0.1),
+        avgRegion(imgData, S, 0.9, 0, 1, 0.1),
+        avgRegion(imgData, S, 0, 0.9, 0.1, 1),
+        avgRegion(imgData, S, 0.9, 0.9, 1, 1),
+      ];
+      const bg = [
+        corners.reduce((s, c) => s + c[0], 0) / 4,
+        corners.reduce((s, c) => s + c[1], 0) / 4,
+        corners.reduce((s, c) => s + c[2], 0) / 4,
+      ];
+      // Muestrear píxeles de la zona central (donde suele estar el gato)
+      const pixels = [];
+      for (let y = Math.floor(S * 0.12); y < Math.floor(S * 0.92); y += 3) {
+        for (let x = Math.floor(S * 0.12); x < Math.floor(S * 0.88); x += 3) {
+          const i = (y * S + x) * 4;
+          const p = [imgData[i], imgData[i + 1], imgData[i + 2]];
+          // Descartar solo si es extremadamente parecido al fondo de las esquinas y está en el borde
+          const edge = x < S * 0.25 || x > S * 0.75 || y < S * 0.22;
+          if (edge && colorDist(p, bg) < 900) continue;
+          pixels.push(p);
+        }
+      }
+
+      const paletteRgb = kMeansColors(pixels, 4);
+      const paletteHex = paletteRgb.map(([r, g, b]) => rgbToHex(r, g, b));
+
+      // Regiones normalizadas [x0, y0, x1, y1] aproximadas para una foto de frente
+      const REGS = {
+        frenteI: [0.28, 0.2, 0.45, 0.36],
+        frenteD: [0.55, 0.2, 0.72, 0.36],
+        mejillaI: [0.16, 0.44, 0.32, 0.62],
+        mejillaD: [0.68, 0.44, 0.84, 0.62],
+        orejaI: [0.16, 0.08, 0.34, 0.24],
+        orejaD: [0.66, 0.08, 0.84, 0.24],
+        ojoI: [0.28, 0.36, 0.45, 0.5],
+        ojoD: [0.55, 0.36, 0.72, 0.5],
+        hocicoI: [0.34, 0.54, 0.5, 0.68],
+        hocicoD: [0.5, 0.54, 0.66, 0.68],
+        menton: [0.42, 0.64, 0.58, 0.75],
+        franjaI: [0.45, 0.2, 0.5, 0.38],
+        franjaD: [0.5, 0.2, 0.55, 0.38],
+        narizI: [0.44, 0.38, 0.5, 0.54],
+        narizD: [0.5, 0.38, 0.56, 0.54],
+        ladoI: [0.18, 0.7, 0.38, 0.92],
+        ladoD: [0.62, 0.7, 0.82, 0.92],
+        pecho: [0.38, 0.74, 0.62, 0.94],
+        codoI: [0.26, 0.8, 0.38, 0.94],
+        codoD: [0.62, 0.8, 0.74, 0.94],
+        pataI: [0.32, 0.86, 0.46, 0.98],
+        pataD: [0.54, 0.86, 0.68, 0.98],
+        cola: [0.76, 0.72, 0.92, 0.92],
+      };
+
+      const zStr = ZONES.map(([k]) => {
+        const reg = REGS[k] || [0.35, 0.35, 0.65, 0.65];
+        const avg = avgRegion(imgData, S, reg[0], reg[1], reg[2], reg[3]);
+        return nearestIdx(avg, paletteRgb);
+      }).join('') + '0';
+
+      const noseAvg = avgRegion(imgData, S, 0.47, 0.52, 0.53, 0.58);
+      const noseLum = (noseAvg[0] * 0.3 + noseAvg[1] * 0.59 + noseAvg[2] * 0.11) / 255;
+
+      paint = clean({
+        c: paletteHex,
+        z: zStr,
+        e: paint?.e || EYE[0],
+        l: !!paint?.l,
+        n: noseLum < 0.35,
+        ...(paint?.s ? { s: paint.s } : {}),
+      });
+      ink = 0;
+      syncLook();
+      showLook();
+      say('¡Listo! Se generó automáticamente desde los colores de tu foto. Si quieres, toca una zona abajo para retocarla a mano y pulsa Guardar.');
+    } catch {
+      say('No pude abrir esa foto. Usa una imagen en JPG, PNG o WebP.');
+    } finally {
+      busyBtn(false);
+    }
+  }
+<!-- ... existing code ... -->
+    if (a === 'share' || a === 'unshare' || a === 'paste') open(a);
+    if (a === 'sethouse') {
+      const code = ($('hcode-in')?.value || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 24);
+      if (!code) {
+        toast('Escribe un código de hogar válido');
+        return;
+      }
+      connectHouse(code, true);
+    }
+    if (a === 'newhouse') {
+      const code = 'CASA-' + Math.random().toString(36).slice(2, 6).toUpperCase();
+      connectHouse(code, false);
+      toast('Nuevo hogar creado: ' + code);
+    }
+    if (a === 'copycode' && houseCode) {
+      navigator.clipboard?.writeText(houseCode).then(
+        () => toast('Código copiado: ' + houseCode),
+        () => toast('Código: ' + houseCode),
+      );
+    }
+    if (a === 'copycats') {
+<!-- ... existing code ... -->
+  function connectHouse(code, pushIfEmpty) {
+    houseCode = code;
+    try { localStorage.setItem(LS_CODE, code); } catch {}
+    fbUnsub?.();
+    fbUnsub = null;
+    if (!window.__GATOS_FB) {
+      mode = 'local';
+      render();
+      return;
+    }
+    const { db, appId, collection, onSnapshot, doc, setDoc } = window.__GATOS_FB;
+    const colRef = collection(db, 'artifacts', appId, 'public', 'data', 'hogar-' + houseCode);
+    mode = 'fb';
+    note('Conectando con el hogar ' + houseCode + '…');
+    let first = true;
+    fbUnsub = onSnapshot(
+      colRef,
+      async (snap) => {
+        const n = {};
+        snap.docs.forEach((d) => (n[d.id] = d.data()));
+        if (first && !snap.docs.length && pushIfEmpty && Object.keys(docs).length) {
+          first = false;
+          for (const [k, v] of Object.entries(docs)) {
+            await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'hogar-' + houseCode, k), v);
+          }
+          note('');
+          return;
+        }
+        first = false;
+        docs = n;
+        local();
+        note('');
+        render();
+      },
+      () => {
+        mode = 'local';
+        note('No se pudo conectar al hogar en la nube. Usando copia local.');
+        render();
+      },
+    );
+  }
+  const start = async (d) => {
+    sel = d.sel || null;
+    route();
+    const back = () => {
+      if (d.dlg && !dlg) {
+        open(d.dlg.kind, d.dlg.id, d.dlg.i, d.vals);
+        d = {};
+      }
+    };
+    let saved = {};
+    try {
+      saved = JSON.parse(localStorage.getItem(LS)) || {};
+      houseCode = localStorage.getItem(LS_CODE) || '';
+    } catch {}
+    const loc = () => {
+      docs = saved;
+      mode = 'local';
+      render();
+      back();
+    };
+    loc();
+    const tryFb = () => {
+      if (window.__GATOS_FB && houseCode) connectHouse(houseCode, false);
+    };
+    if (window.__GATOS_FB) tryFb();
+    else window.addEventListener('gatos-fb-ready', tryFb, { once: true });
+  };
+  window.claude?.hot?.snapshot?.(() => ({
+    sel,
+    dlg,
+    vals: dlg ? Object.fromEntries(Object.entries(vals()).filter(([, v]) => typeof v === 'string')) : null,
+  }));
+  window.claude?.hot?.ready ? window.claude.hot.ready(start) : start(window.claude?.hot?.data ?? {});
+}
+  </script>
+</body>
+</html>
